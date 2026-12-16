@@ -1,0 +1,10 @@
+[
+  {
+    "id": "jarosa",
+    "name": "La Jarosa",
+    "center": [40.66917, -4.12194],
+    "zoom": 15,
+    "bounds": [[40.655, -4.140], [40.682, -4.105]],
+    "isobaths": "assets/reservoirs/jarosa.geojson"
+  }
+]
