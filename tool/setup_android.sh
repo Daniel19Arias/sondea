@@ -50,6 +50,24 @@ EOF
     mv android/build.gradle.new android/build.gradle
   fi
 fi
+# ota_update exige "core library desugaring".
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path("android/app/build.gradle.kts")
+if not p.exists():
+    raise SystemExit(0)
+s = p.read_text()
+if "isCoreLibraryDesugaringEnabled" in s:
+    raise SystemExit(0)
+if "compileOptions {" not in s:
+    print("AVISO: no encuentro compileOptions; activa el desugaring a mano")
+    raise SystemExit(0)
+s = s.replace("compileOptions {", "compileOptions {\n        isCoreLibraryDesugaringEnabled = true", 1)
+s += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n}\n'
+p.write_text(s)
+print("Desugaring activado")
+PY
+
 # Firma release con la clave fija si KEYSTORE_PATH/KEYSTORE_PASSWORD están definidos
 # (CI). Sin ellas se usa la clave debug (suficiente para probar en local).
 python3 - <<'PY'
