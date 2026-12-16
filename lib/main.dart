@@ -4,6 +4,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'db.dart';
 import 'map_screen.dart';
+import 'theme.dart';
 
 const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
 const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
@@ -34,10 +35,7 @@ class SondeaApp extends StatelessWidget {
     return MaterialApp(
       title: 'Sondea',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: const Color(0xFF0B6E8A),
-        useMaterial3: true,
-      ),
+      theme: buildTheme(),
       home: MapScreen(db: db),
     );
   }

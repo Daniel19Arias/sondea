@@ -1,12 +1,15 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'db.dart';
+import 'main.dart' show hasBackend;
+
+SupabaseClient? get _client => hasBackend ? Supabase.instance.client : null;
 
 /// Envía a Supabase lo que está pendiente. Si no hay sesión o red, no hace nada.
 Future<void> syncPending(LocalDb db) async {
-  final client = Supabase.instance.client;
-  final user = client.auth.currentUser;
-  if (user == null) return;
+  final client = _client;
+  final user = client?.auth.currentUser;
+  if (client == null || user == null) return;
 
   try {
     final catches = await db.unsynced('catches');
@@ -22,6 +25,7 @@ Future<void> syncPending(LocalDb db) async {
             'species': r['species'],
             'weight_kg': r['weight_kg'],
             'bait': r['bait'],
+            'note': r['note'],
           }
       ]);
       await db.markSynced('catches', [for (final r in catches) r['id']! as String]);
@@ -44,4 +48,47 @@ Future<void> syncPending(LocalDb db) async {
   } catch (_) {
     // Sin red o error temporal: se reintentará en la siguiente sincronización.
   }
+}
+
+/// Baja los datos de la cuenta (útil al entrar desde otro teléfono).
+Future<void> pullRemote(LocalDb db) async {
+  final client = _client;
+  if (client == null || client.auth.currentUser == null) return;
+  try {
+    final catches = await client.from('catches').select();
+    await db.insertSynced('catches', [
+      for (final r in catches)
+        {
+          'id': r['id'],
+          'lat': (r['lat'] as num).toDouble(),
+          'lng': (r['lng'] as num).toDouble(),
+          'created_at': r['created_at'],
+          'species': r['species'],
+          'weight_kg': (r['weight_kg'] as num?)?.toDouble(),
+          'bait': r['bait'],
+          'note': r['note'],
+        }
+    ]);
+    final wps = await client.from('waypoints').select();
+    await db.insertSynced('waypoints', [
+      for (final r in wps)
+        {
+          'id': r['id'],
+          'name': r['name'],
+          'lat': (r['lat'] as num).toDouble(),
+          'lng': (r['lng'] as num).toDouble(),
+        }
+    ]);
+  } catch (_) {
+    // Sin red: se intentará la próxima vez.
+  }
+}
+
+/// Borra en el servidor (si hay sesión). Mejor esfuerzo.
+Future<void> deleteRemote(String table, String id) async {
+  final client = _client;
+  if (client == null || client.auth.currentUser == null) return;
+  try {
+    await client.from(table).delete().eq('id', id);
+  } catch (_) {}
 }

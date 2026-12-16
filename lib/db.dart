@@ -13,6 +13,7 @@ class Catch {
     this.species,
     this.weightKg,
     this.bait,
+    this.note,
     this.synced = false,
   });
 
@@ -23,6 +24,7 @@ class Catch {
   final String? species;
   final double? weightKg;
   final String? bait;
+  final String? note;
   final bool synced;
 
   factory Catch.fromRow(Map<String, Object?> r) => Catch(
@@ -33,6 +35,7 @@ class Catch {
         species: r['species'] as String?,
         weightKg: r['weight_kg'] as double?,
         bait: r['bait'] as String?,
+        note: r['note'] as String?,
         synced: (r['synced'] as int? ?? 0) == 1,
       );
 
@@ -44,6 +47,7 @@ class Catch {
         'species': species,
         'weight_kg': weightKg,
         'bait': bait,
+        'note': note,
         'synced': synced ? 1 : 0,
       };
 }
@@ -89,7 +93,7 @@ class LocalDb {
     final path = p.join(await getDatabasesPath(), 'sondea.db');
     final db = await openDatabase(
       path,
-      version: 1,
+      version: 2,
       onCreate: (db, _) async {
         await db.execute('''
           CREATE TABLE catches(
@@ -100,6 +104,7 @@ class LocalDb {
             species TEXT,
             weight_kg REAL,
             bait TEXT,
+            note TEXT,
             synced INTEGER NOT NULL DEFAULT 0
           )''');
         await db.execute('''
@@ -110,6 +115,11 @@ class LocalDb {
             lng REAL NOT NULL,
             synced INTEGER NOT NULL DEFAULT 0
           )''');
+      },
+      onUpgrade: (db, oldVersion, _) async {
+        if (oldVersion < 2) {
+          await db.execute('ALTER TABLE catches ADD COLUMN note TEXT');
+        }
       },
     );
     return LocalDb._(db);
@@ -128,6 +138,9 @@ class LocalDb {
         whereArgs: [c.id],
       );
 
+  Future<void> deleteCatch(String id) async =>
+      _db.delete('catches', where: 'id = ?', whereArgs: [id]);
+
   Future<List<Catch>> catches() async {
     final rows = await _db.query('catches', orderBy: 'created_at DESC');
     return rows.map(Catch.fromRow).toList();
@@ -138,6 +151,9 @@ class LocalDb {
     await _db.insert('waypoints', w.toRow());
     return w;
   }
+
+  Future<void> deleteWaypoint(String id) async =>
+      _db.delete('waypoints', where: 'id = ?', whereArgs: [id]);
 
   Future<List<Waypoint>> waypoints() async {
     final rows = await _db.query('waypoints', orderBy: 'name');
@@ -151,5 +167,18 @@ class LocalDb {
     if (ids.isEmpty) return;
     final marks = List.filled(ids.length, '?').join(',');
     await _db.rawUpdate('UPDATE $table SET synced = 1 WHERE id IN ($marks)', ids);
+  }
+
+  /// Inserta filas bajadas del servidor sin pisar las locales.
+  Future<void> insertSynced(String table, List<Map<String, Object?>> rows) async {
+    final batch = _db.batch();
+    for (final r in rows) {
+      batch.insert(
+        table,
+        {...r, 'synced': 1},
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+    await batch.commit(noResult: true);
   }
 }

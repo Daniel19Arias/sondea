@@ -8,7 +8,8 @@ create table if not exists public.catches (
   created_at timestamptz not null,
   species text,
   weight_kg double precision,
-  bait text
+  bait text,
+  note text
 );
 
 create table if not exists public.waypoints (
@@ -35,3 +36,6 @@ create policy "waypoints_own" on public.waypoints
 
 create index if not exists catches_user_idx on public.catches(user_id);
 create index if not exists waypoints_user_idx on public.waypoints(user_id);
+
+-- Si ya tenías la tabla creada de antes:
+alter table public.catches add column if not exists note text;

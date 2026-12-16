@@ -1,8 +1,7 @@
 import 'dart:async';
-import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_tile_caching/flutter_map_tile_caching.dart';
 import 'package:geolocator/geolocator.dart';
@@ -10,9 +9,14 @@ import 'package:latlong2/latlong.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'auth_screen.dart';
+import 'catch_sheet.dart';
 import 'db.dart';
+import 'geo.dart';
+import 'lists.dart';
 import 'main.dart' show hasBackend;
+import 'reservoir.dart';
 import 'sync.dart';
+import 'theme.dart';
 
 // Ortofoto PNOA (Instituto Geográfico Nacional, CC BY 4.0).
 const _pnoaUrl = 'https://www.ign.es/wmts/pnoa-ma?request=GetTile&service=WMTS'
@@ -22,65 +26,15 @@ const _pnoaUrl = 'https://www.ign.es/wmts/pnoa-ma?request=GetTile&service=WMTS'
 
 const _store = FMTCStore('base');
 
-class Reservoir {
-  Reservoir({
-    required this.id,
-    required this.name,
-    required this.center,
-    required this.zoom,
-    required this.bounds,
-    required this.isobaths,
-  });
+enum MapMode { foto, lleno, isobatas }
 
-  final String id;
-  final String name;
-  final LatLng center;
-  final double zoom;
-  final LatLngBounds bounds;
-  final List<Isobath> isobaths;
-}
-
-class Isobath {
-  Isobath(this.depthM, this.points);
-  final double depthM;
-  final List<LatLng> points;
-}
-
-Future<Reservoir> loadReservoir() async {
-  final index = jsonDecode(await rootBundle.loadString('assets/reservoirs/index.json'))
-      as List<dynamic>;
-  final r = index.first as Map<String, dynamic>;
-  LatLng ll(List<dynamic> v) => LatLng((v[0] as num).toDouble(), (v[1] as num).toDouble());
-
-  final geo = jsonDecode(await rootBundle.loadString(r['isobaths'] as String))
-      as Map<String, dynamic>;
-  final isobaths = <Isobath>[];
-  for (final f in (geo['features'] as List<dynamic>)) {
-    final props = (f['properties'] ?? {}) as Map<String, dynamic>;
-    final depth = (props['depth'] as num?)?.toDouble() ?? 0;
-    final g = f['geometry'] as Map<String, dynamic>;
-    List<LatLng> line(List<dynamic> coords) => [
-          for (final c in coords)
-            LatLng((c[1] as num).toDouble(), (c[0] as num).toDouble()) // GeoJSON = lng,lat
-        ];
-    if (g['type'] == 'LineString') {
-      isobaths.add(Isobath(depth, line(g['coordinates'] as List<dynamic>)));
-    } else if (g['type'] == 'MultiLineString') {
-      for (final part in g['coordinates'] as List<dynamic>) {
-        isobaths.add(Isobath(depth, line(part as List<dynamic>)));
-      }
-    }
-  }
-
-  final b = r['bounds'] as List<dynamic>;
-  return Reservoir(
-    id: r['id'] as String,
-    name: r['name'] as String,
-    center: ll(r['center'] as List<dynamic>),
-    zoom: (r['zoom'] as num).toDouble(),
-    bounds: LatLngBounds(ll(b[0] as List<dynamic>), ll(b[1] as List<dynamic>)),
-    isobaths: isobaths,
-  );
+extension on MapMode {
+  String get label => switch (this) {
+        MapMode.foto => 'Foto',
+        MapMode.lleno => 'Lleno',
+        MapMode.isobatas => 'Isobatas',
+      };
+  MapMode get next => MapMode.values[(index + 1) % MapMode.values.length];
 }
 
 class MapScreen extends StatefulWidget {
@@ -92,17 +46,27 @@ class MapScreen extends StatefulWidget {
 }
 
 class _MapScreenState extends State<MapScreen> {
+  final _scaffold = GlobalKey<ScaffoldState>();
   final _map = MapController();
-  final _distance = const Distance();
+  final _polyCache = <String, List<Polygon>>{};
 
-  Reservoir? _reservoir;
+  List<Reservoir> _reservoirs = [];
+  int _ri = 0;
+  MapMode _mode = MapMode.lleno;
+  bool _full = false;
+  double _rotation = 0;
+
   List<Catch> _catches = [];
   List<Waypoint> _waypoints = [];
   final List<LatLng> _track = [];
   LatLng? _me;
+  Position? _pos;
+  double _todayMeters = 0;
   Waypoint? _target;
   StreamSubscription<Position>? _posSub;
   double? _downloadProgress;
+
+  Reservoir get _res => _reservoirs[_ri];
 
   @override
   void initState() {
@@ -111,11 +75,16 @@ class _MapScreenState extends State<MapScreen> {
   }
 
   Future<void> _init() async {
-    final reservoir = await loadReservoir();
+    final reservoirs = await loadReservoirs();
     await _reload();
     if (!mounted) return;
-    setState(() => _reservoir = reservoir);
-    await _startLocation();
+    setState(() => _reservoirs = reservoirs);
+    _startLocation();
+    if (hasBackend && Supabase.instance.client.auth.currentUser != null) {
+      await pullRemote(widget.db);
+      await syncPending(widget.db);
+      await _reload();
+    }
   }
 
   Future<void> _reload() async {
@@ -139,11 +108,17 @@ class _MapScreenState extends State<MapScreen> {
     _posSub = Geolocator.getPositionStream(
       locationSettings: const LocationSettings(
         accuracy: LocationAccuracy.best,
-        distanceFilter: 3,
+        distanceFilter: 2,
       ),
     ).listen((p) {
       final ll = LatLng(p.latitude, p.longitude);
       setState(() {
+        final prev = _me;
+        if (prev != null && p.accuracy <= 25) {
+          final step = metersBetween(prev, ll);
+          if (step > 2) _todayMeters += step;
+        }
+        _pos = p;
         _me = ll;
         _track.add(ll);
       });
@@ -160,58 +135,38 @@ class _MapScreenState extends State<MapScreen> {
   // ---- Capturas -----------------------------------------------------------
 
   Future<void> _addCatch() async {
-    final pos = _me ?? _map.camera.center;
-    final c = await widget.db.addCatch(pos.latitude, pos.longitude);
+    final at = _me ?? _map.camera.center;
+    final fish = await widget.db.addCatch(at.latitude, at.longitude);
     await _reload();
     _sync();
     if (!mounted) return;
-    _snack(_me == null ? 'Captura guardada en el centro del mapa' : 'Captura guardada');
-    _editCatch(c);
+    if (_me == null) _snack('Sin GPS: guardado en el centro del mapa');
+    await _openCatch(fish, isNew: true);
   }
 
-  Future<void> _editCatch(Catch c) async {
-    final weight = TextEditingController(text: c.weightKg?.toString() ?? '');
-    final bait = TextEditingController(text: c.bait ?? '');
-    final species = TextEditingController(text: c.species ?? '');
-    final saved = await showModalBottomSheet<bool>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: EdgeInsets.fromLTRB(
-            24, 24, 24, MediaQuery.of(ctx).viewInsets.bottom + 24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-                controller: species,
-                decoration: const InputDecoration(labelText: 'Especie (opcional)')),
-            TextField(
-                controller: weight,
-                keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: 'Peso en kg (opcional)')),
-            TextField(
-                controller: bait,
-                decoration: const InputDecoration(labelText: 'Cebo (opcional)')),
-            const SizedBox(height: 16),
-            FilledButton(
-                onPressed: () => Navigator.pop(ctx, true), child: const Text('Guardar')),
-          ],
-        ),
-      ),
+  Future<void> _openCatch(Catch fish, {bool isNew = false}) async {
+    final local = fish.createdAt.toLocal();
+    final n = _catches.where((c) => sameDay(c.createdAt.toLocal(), local)).length;
+    final hint = isNew
+        ? '${n <= 1 ? 'Primer pez de hoy.' : 'Pez nº $n de hoy.'} '
+            'Si quieres, apunta el peso y el cebo.'
+        : null;
+    final res = await showCatchSheet(
+      context,
+      fish: fish,
+      title: '${isNew ? 'Pez guardado' : 'Pez'} · ${hhmm(local)}',
+      hint: hint,
+      canDelete: !isNew,
     );
-    if (saved == true) {
-      await widget.db.updateCatch(Catch(
-        id: c.id,
-        lat: c.lat,
-        lng: c.lng,
-        createdAt: c.createdAt,
-        species: species.text.trim().isEmpty ? null : species.text.trim(),
-        weightKg: double.tryParse(weight.text.replaceAll(',', '.')),
-        bait: bait.text.trim().isEmpty ? null : bait.text.trim(),
-      ));
-      await _reload();
-      _sync();
+    if (res == null) return;
+    if (res.delete) {
+      await widget.db.deleteCatch(fish.id);
+      deleteRemote('catches', fish.id);
+    } else if (res.updated != null) {
+      await widget.db.updateCatch(res.updated!);
     }
+    await _reload();
+    _sync();
   }
 
   // ---- Puntos y navegación ------------------------------------------------
@@ -223,9 +178,10 @@ class _MapScreenState extends State<MapScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Guardar punto'),
         content: TextField(
-            controller: name,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: 'Nombre')),
+          controller: name,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: 'Nombre'),
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancelar')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Guardar')),
@@ -257,24 +213,23 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  String _navText() {
-    final me = _me, t = _target;
-    if (t == null) return '';
-    if (me == null) return 'Esperando GPS…';
-    final to = LatLng(t.lat, t.lng);
-    final m = _distance.as(LengthUnit.Meter, me, to);
-    final bearing = (_distance.bearing(me, to) + 360) % 360;
-    const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO'];
-    final card = dirs[((bearing + 22.5) ~/ 45) % 8];
-    final dist = m >= 1000 ? '${(m / 1000).toStringAsFixed(2)} km' : '${m.round()} m';
-    return '${t.name}: $dist · ${bearing.round()}° $card';
+  String? _hintLine() {
+    final me = _me;
+    if (me == null) return null;
+    final t = _target;
+    if (t != null) {
+      final to = LatLng(t.lat, t.lng);
+      return '→ ${t.name}: ${fmtDist(metersBetween(me, to))} al ${cardinal(bearingTo(me, to))}';
+    }
+    final n = _res.nearestContour(me);
+    if (n == null) return null;
+    return '→ Curva de ${n.depthM.round()} m: ${fmtDist(n.meters)} al ${cardinal(n.bearing)}';
   }
 
   // ---- Offline ------------------------------------------------------------
 
   Future<void> _downloadOffline() async {
-    final r = _reservoir;
-    if (r == null) return;
+    final r = _res;
     setState(() => _downloadProgress = 0);
     try {
       final region = RectangleRegion(r.bounds).toDownloadable(
@@ -306,7 +261,9 @@ class _MapScreenState extends State<MapScreen> {
       final ok = await Navigator.of(context)
           .push<bool>(MaterialPageRoute(builder: (_) => const AuthScreen()));
       if (ok == true) {
-        await _sync();
+        await pullRemote(widget.db);
+        await syncPending(widget.db);
+        await _reload();
         _snack('Sesión iniciada');
       }
     } else {
@@ -316,131 +273,459 @@ class _MapScreenState extends State<MapScreen> {
     }
   }
 
+  void _selectReservoir(int i) {
+    setState(() => _ri = i);
+    _map.move(_reservoirs[i].center, _reservoirs[i].zoom);
+  }
+
   @override
   void dispose() {
     _posSub?.cancel();
+    _map.dispose();
     super.dispose();
+  }
+
+  // ---- UI -----------------------------------------------------------------
+
+  List<Polygon> _polygons(Reservoir r) {
+    final alpha = _mode == MapMode.isobatas ? 255 : 150;
+    return _polyCache.putIfAbsent('${r.id}-$alpha', () {
+      return [
+        for (final b in r.bands)
+          Polygon(
+            points: b.outer,
+            holePointsList: b.holes.isEmpty ? null : b.holes,
+            color: depthColor(b.depthM).withAlpha(alpha),
+          ),
+      ];
+    });
+  }
+
+  Widget _dot(Color color, {IconData? icon, double size = 26}) => Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: color,
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white, width: 2.5),
+          boxShadow: const [BoxShadow(blurRadius: 4, color: Colors.black38)],
+        ),
+        child: icon == null ? null : Icon(icon, size: size * 0.55, color: Colors.white),
+      );
+
+  Widget _roundButton(IconData? icon, VoidCallback onTap, {Widget? child, String? tooltip}) {
+    return Tooltip(
+      message: tooltip ?? '',
+      child: Material(
+        color: Colors.white,
+        elevation: 3,
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 44,
+            height: 44,
+            child: child ?? Icon(icon, color: kNavy),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _mapView(Reservoir r) {
+    final heading = _headingDeg();
+    final showDepth = _mode != MapMode.foto;
+    final target = _target;
+    return FlutterMap(
+      mapController: _map,
+      options: MapOptions(
+        initialCenter: r.center,
+        initialZoom: r.zoom,
+        maxZoom: 19,
+        backgroundColor: _mode == MapMode.isobatas ? kLand : const Color(0xFFE0E0E0),
+        onLongPress: (_, ll) => _addWaypoint(ll),
+        onMapEvent: (_) {
+          final rot = _map.camera.rotation;
+          if (rot != _rotation) setState(() => _rotation = rot);
+        },
+      ),
+      children: [
+        if (_mode != MapMode.isobatas)
+          TileLayer(
+            urlTemplate: _pnoaUrl,
+            userAgentPackageName: 'app.sondea',
+            tileProvider: _store.getTileProvider(),
+          ),
+        if (showDepth) PolygonLayer(polygons: _polygons(r)),
+        PolylineLayer(polylines: [
+          if (_track.length > 1)
+            Polyline(points: _track, strokeWidth: 3, color: Colors.orangeAccent),
+          if (target != null && _me != null)
+            Polyline(
+              points: [_me!, LatLng(target.lat, target.lng)],
+              strokeWidth: 3,
+              color: kAccent,
+              pattern: StrokePattern.dashed(segments: const [10, 8]),
+            ),
+        ]),
+        MarkerLayer(markers: [
+          for (final w in _waypoints)
+            Marker(
+              point: LatLng(w.lat, w.lng),
+              width: 34,
+              height: 34,
+              rotate: true,
+              child: GestureDetector(
+                onTap: () => _openWaypoint(w),
+                child: _dot(kBrand, icon: Icons.drag_handle, size: 30),
+              ),
+            ),
+          for (final c in _catches)
+            Marker(
+              point: LatLng(c.lat, c.lng),
+              width: 30,
+              height: 30,
+              rotate: true,
+              child: GestureDetector(
+                onTap: () => _openCatch(c),
+                child: _dot(kAccent, size: 22),
+              ),
+            ),
+          if (_me != null)
+            Marker(
+              point: _me!,
+              width: 40,
+              height: 40,
+              child: Transform.rotate(
+                angle: (heading ?? 0) * math.pi / 180,
+                child: const Icon(Icons.navigation, color: kBrand, size: 34),
+              ),
+            ),
+        ]),
+        const RichAttributionWidget(
+          alignment: AttributionAlignment.bottomLeft,
+          attributions: [
+            TextSourceAttribution('PNOA © IGN'),
+            TextSourceAttribution('No es una carta náutica'),
+          ],
+        ),
+      ],
+    );
+  }
+
+  double? _headingDeg() {
+    final p = _pos;
+    if (p == null || p.speed < 0.5 || p.heading < 0) return null;
+    return p.heading;
+  }
+
+  Widget _topLeft(Reservoir r) {
+    final acc = _pos?.accuracy;
+    return Row(
+      children: [
+        _roundButton(Icons.menu, () => _scaffold.currentState?.openDrawer(), tooltip: 'Menú'),
+        const SizedBox(width: 8),
+        Material(
+          color: Colors.white,
+          elevation: 3,
+          borderRadius: BorderRadius.circular(22),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(r.name,
+                    style: const TextStyle(fontWeight: FontWeight.w800, color: kNavy)),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.circle,
+                        size: 8, color: acc == null ? Colors.grey : Colors.green),
+                    const SizedBox(width: 4),
+                    Text(
+                      acc == null ? 'Buscando GPS…' : 'GPS ±${acc.round()} m',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: acc == null ? Colors.grey.shade700 : Colors.green.shade700,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _controls() {
+    return Column(
+      children: [
+        _roundButton(
+          _full ? Icons.fullscreen_exit : Icons.fullscreen,
+          () => setState(() => _full = !_full),
+          tooltip: 'Pantalla completa',
+        ),
+        const SizedBox(height: 8),
+        _roundButton(
+          Icons.my_location,
+          () {
+            final me = _me;
+            if (me != null) {
+              _map.move(me, math.max(_map.camera.zoom, 16));
+            } else {
+              _snack('Esperando GPS…');
+            }
+          },
+          tooltip: 'Mi posición',
+        ),
+        const SizedBox(height: 8),
+        _roundButton(
+          null,
+          () => _map.rotate(0),
+          tooltip: 'Norte arriba',
+          child: Transform.rotate(
+            angle: -_rotation * math.pi / 180,
+            child: const Icon(Icons.navigation, color: kAccent),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _stat(String value, String label) => Expanded(
+        child: Column(
+          children: [
+            Text(value,
+                style: const TextStyle(
+                    fontSize: 24, fontWeight: FontWeight.w800, color: kNavy)),
+            Text(label, style: TextStyle(fontSize: 11, color: Colors.grey.shade700)),
+          ],
+        ),
+      );
+
+  Widget _navPanel() {
+    final speed = (_pos?.speed ?? 0) * 3.6;
+    final h = _headingDeg();
+    final today = _todayMeters >= 1000
+        ? (_todayMeters / 1000).toStringAsFixed(1).replaceAll('.', ',')
+        : _todayMeters.round().toString();
+    final line = _hintLine();
+    return Card(
+      elevation: 3,
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                _stat(speed.toStringAsFixed(1).replaceAll('.', ','), 'km/h'),
+                _stat(h == null ? '–' : '${h.round()}° ${cardinal(h)}', 'rumbo'),
+                _stat(today, _todayMeters >= 1000 ? 'km hoy' : 'm hoy'),
+              ],
+            ),
+            if (line != null) ...[
+              const Divider(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(line,
+                        style: const TextStyle(
+                            color: kAccent, fontWeight: FontWeight.w700)),
+                  ),
+                  if (_target != null)
+                    GestureDetector(
+                      onTap: () => setState(() => _target = null),
+                      child: const Icon(Icons.close, size: 20),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _layerChip() {
+    return Material(
+      color: Colors.white,
+      elevation: 3,
+      borderRadius: BorderRadius.circular(24),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: () {
+          if (!_res.hasDepthData && _mode == MapMode.foto) {
+            _snack('Este embalse aún no tiene datos de profundidad');
+          }
+          setState(() => _mode = _mode.next);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.layers, color: kBrand),
+              const SizedBox(width: 8),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('MAPA',
+                      style: TextStyle(
+                          fontSize: 9,
+                          letterSpacing: 1,
+                          color: Colors.grey.shade700,
+                          fontWeight: FontWeight.w700)),
+                  Text(_mode.label,
+                      style: const TextStyle(fontWeight: FontWeight.w800, color: kNavy)),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Drawer _drawer() {
+    return Drawer(
+      child: SafeArea(
+        child: ListView(
+          padding: EdgeInsets.zero,
+          children: [
+            Container(
+              color: kNavy,
+              padding: const EdgeInsets.fromLTRB(20, 28, 20, 20),
+              child: const Text('Sondea',
+                  style: TextStyle(
+                      color: Colors.white, fontSize: 28, fontWeight: FontWeight.w800)),
+            ),
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Text('EMBALSES', style: TextStyle(fontSize: 11, letterSpacing: 1)),
+            ),
+            for (var i = 0; i < _reservoirs.length; i++)
+              ListTile(
+                selected: i == _ri,
+                leading: const Icon(Icons.water),
+                title: Text(_reservoirs[i].name),
+                subtitle: _reservoirs[i].hasDepthData ? null : const Text('Sin datos de profundidad'),
+                onTap: () {
+                  Navigator.pop(context);
+                  _selectReservoir(i);
+                },
+              ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.menu_book),
+              title: const Text('Mi diario'),
+              onTap: () async {
+                Navigator.pop(context);
+                final at = await Navigator.of(context).push<LatLng>(
+                    MaterialPageRoute(builder: (_) => DiaryScreen(db: widget.db)));
+                await _reload();
+                if (at != null) _map.move(at, 17);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.place),
+              title: const Text('Puntos guardados'),
+              onTap: () async {
+                Navigator.pop(context);
+                final w = await Navigator.of(context).push<Waypoint>(
+                    MaterialPageRoute(builder: (_) => PointsScreen(db: widget.db)));
+                await _reload();
+                if (w != null) setState(() => _target = w);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.download),
+              title: Text('Descargar mapa de ${_res.name}'),
+              enabled: _downloadProgress == null,
+              onTap: () {
+                Navigator.pop(context);
+                _downloadOffline();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.account_circle),
+              title: Text(hasBackend && Supabase.instance.client.auth.currentUser != null
+                  ? 'Cerrar sesión'
+                  : 'Cuenta y sincronización'),
+              onTap: () {
+                Navigator.pop(context);
+                _account();
+              },
+            ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.info_outline),
+              title: const Text('Aviso y créditos'),
+              onTap: () {
+                Navigator.pop(context);
+                showAboutDialog(
+                  context: context,
+                  applicationName: 'Sondea',
+                  children: const [
+                    Text('No es una carta náutica. No la uses para tu seguridad en el agua.\n\n'
+                        'Ortofoto: PNOA © Instituto Geográfico Nacional (CC BY 4.0).'),
+                  ],
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final r = _reservoir;
-    if (r == null) {
+    if (_reservoirs.isEmpty) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    final target = _target;
+    final r = _res;
+    final pad = MediaQuery.of(context).padding;
     return Scaffold(
-      appBar: AppBar(
-        title: Text(r.name),
-        actions: [
-          IconButton(
-            tooltip: 'Descargar mapa offline',
-            icon: const Icon(Icons.download),
-            onPressed: _downloadProgress == null ? _downloadOffline : null,
-          ),
-          IconButton(
-            tooltip: 'Cuenta',
-            icon: const Icon(Icons.account_circle),
-            onPressed: _account,
-          ),
-        ],
-        bottom: _downloadProgress == null
-            ? null
-            : PreferredSize(
-                preferredSize: const Size.fromHeight(4),
-                child: LinearProgressIndicator(value: _downloadProgress),
-              ),
-      ),
+      key: _scaffold,
+      drawer: _drawer(),
       body: Stack(
         children: [
-          FlutterMap(
-            mapController: _map,
-            options: MapOptions(
-              initialCenter: r.center,
-              initialZoom: r.zoom,
-              onLongPress: (_, ll) => _addWaypoint(ll),
-            ),
-            children: [
-              TileLayer(
-                urlTemplate: _pnoaUrl,
-                userAgentPackageName: 'app.sondea',
-                tileProvider: _store.getTileProvider(),
+          _mapView(r),
+          if (!_full) Positioned(top: pad.top + 8, left: 8, child: _topLeft(r)),
+          Positioned(top: pad.top + 8, right: 8, child: _controls()),
+          if (!_full && _me != null)
+            Positioned(top: pad.top + 64, left: 8, right: 64, child: _navPanel()),
+          if (!_full) Positioned(left: 8, bottom: pad.bottom + 40, child: _layerChip()),
+          Positioned(
+            right: 16,
+            bottom: pad.bottom + 16,
+            child: FilledButton(
+              onPressed: _addCatch,
+              style: FilledButton.styleFrom(
+                backgroundColor: kAccent,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(110, 56),
+                shape: const StadiumBorder(),
+                elevation: 4,
+                textStyle: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
               ),
-              PolylineLayer(polylines: [
-                for (final i in r.isobaths)
-                  Polyline(points: i.points, strokeWidth: 1.5, color: Colors.cyanAccent),
-                if (_track.length > 1)
-                  Polyline(points: _track, strokeWidth: 3, color: Colors.orangeAccent),
-                if (target != null && _me != null)
-                  Polyline(
-                    points: [_me!, LatLng(target.lat, target.lng)],
-                    strokeWidth: 3,
-                    color: Colors.redAccent,
-                  ),
-              ]),
-              MarkerLayer(markers: [
-                for (final w in _waypoints)
-                  Marker(
-                    point: LatLng(w.lat, w.lng),
-                    width: 40,
-                    height: 40,
-                    child: GestureDetector(
-                      onTap: () => _openWaypoint(w),
-                      child: const Icon(Icons.place, color: Colors.redAccent, size: 36),
-                    ),
-                  ),
-                for (final c in _catches)
-                  Marker(
-                    point: LatLng(c.lat, c.lng),
-                    width: 32,
-                    height: 32,
-                    child: GestureDetector(
-                      onTap: () => _editCatch(c),
-                      child: const Icon(Icons.set_meal, color: Colors.yellowAccent, size: 28),
-                    ),
-                  ),
-                if (_me != null)
-                  Marker(
-                    point: _me!,
-                    width: 24,
-                    height: 24,
-                    child: const Icon(Icons.my_location, color: Colors.blueAccent),
-                  ),
-              ]),
-              const RichAttributionWidget(attributions: [
-                TextSourceAttribution('PNOA © Instituto Geográfico Nacional (CC BY 4.0)'),
-              ]),
-            ],
+              child: const Text('+ Pez'),
+            ),
           ),
-          if (target != null)
+          if (_downloadProgress != null)
             Positioned(
-              top: 8,
-              left: 8,
-              right: 8,
-              child: Card(
-                child: ListTile(
-                  title: Text(_navText()),
-                  trailing: IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => setState(() => _target = null),
-                  ),
-                ),
-              ),
+              top: 0,
+              left: 0,
+              right: 0,
+              child: LinearProgressIndicator(value: _downloadProgress),
             ),
-          const Positioned(
-            left: 8,
-            bottom: 8,
-            child: Text(
-              'No es una carta náutica',
-              style: TextStyle(color: Colors.white, shadows: [Shadow(blurRadius: 4)]),
-            ),
-          ),
         ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _addCatch,
-        icon: const Icon(Icons.add),
-        label: const Text('Pez'),
       ),
     );
   }
