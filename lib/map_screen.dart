@@ -17,6 +17,7 @@ import 'main.dart' show hasBackend;
 import 'reservoir.dart';
 import 'sync.dart';
 import 'theme.dart';
+import 'updater.dart';
 
 // Ortofoto PNOA (Instituto Geográfico Nacional, CC BY 4.0).
 const _pnoaUrl = 'https://www.ign.es/wmts/pnoa-ma?request=GetTile&service=WMTS'
@@ -80,6 +81,7 @@ class _MapScreenState extends State<MapScreen> {
     if (!mounted) return;
     setState(() => _reservoirs = reservoirs);
     _startLocation();
+    checkAndUpdate(context);
     if (hasBackend && Supabase.instance.client.auth.currentUser != null) {
       await pullRemote(widget.db);
       await syncPending(widget.db);
@@ -663,6 +665,14 @@ class _MapScreenState extends State<MapScreen> {
               },
             ),
             const Divider(),
+            ListTile(
+              leading: const Icon(Icons.system_update),
+              title: const Text('Buscar actualizaciones'),
+              onTap: () {
+                Navigator.pop(context);
+                checkAndUpdate(context, manual: true);
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.info_outline),
               title: const Text('Aviso y créditos'),

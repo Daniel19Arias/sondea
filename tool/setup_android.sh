@@ -9,7 +9,7 @@ if [ ! -d android ]; then
 fi
 
 MANIFEST=android/app/src/main/AndroidManifest.xml
-for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET; do
+for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET REQUEST_INSTALL_PACKAGES; do
   if ! grep -q "android.permission.$perm" "$MANIFEST"; then
     sed -i "s|<application|<uses-permission android:name=\"android.permission.$perm\"/>\n    <application|" "$MANIFEST"
   fi
@@ -50,4 +50,37 @@ EOF
     mv android/build.gradle.new android/build.gradle
   fi
 fi
+# Firma release con la clave fija si KEYSTORE_PATH/KEYSTORE_PASSWORD están definidos
+# (CI). Sin ellas se usa la clave debug (suficiente para probar en local).
+python3 - <<'PY'
+import re, pathlib
+p = pathlib.Path("android/app/build.gradle.kts")
+if not p.exists():
+    print("AVISO: no hay android/app/build.gradle.kts; firma sin configurar")
+    raise SystemExit(0)
+s = p.read_text()
+if "create(\"sondea\")" in s:
+    raise SystemExit(0)
+block = '''    signingConfigs {
+        create("sondea") {
+            val ks = System.getenv("KEYSTORE_PATH")
+            if (ks != null) {
+                storeFile = file(ks)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = "sondea"
+                keyPassword = System.getenv("KEYSTORE_PASSWORD")
+            }
+        }
+    }
+
+'''
+old = 'signingConfig = signingConfigs.getByName("debug")'
+if old not in s or "buildTypes {" not in s:
+    print("AVISO: plantilla de Gradle distinta; revisa la firma a mano")
+    raise SystemExit(0)
+s = s.replace("buildTypes {", block + "    buildTypes {", 1)
+s = s.replace(old, 'signingConfig = if (System.getenv("KEYSTORE_PATH") != null) signingConfigs.getByName("sondea") else signingConfigs.getByName("debug")', 1)
+p.write_text(s)
+print("Firma configurada")
+PY
 echo "Android listo."

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: write
+
 jobs:
   android:
     runs-on: ubuntu-latest
@@ -18,15 +21,43 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Clave de firma
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+          KSPW: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KS" ] && [ -n "$KSPW" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/sondea.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/sondea.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KSPW" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Faltan los secretos KEYSTORE_BASE64/KEYSTORE_PASSWORD: APK con clave debug, sin release ni auto-actualización."
+          fi
+
       - run: bash tool/setup_android.sh
       - run: flutter pub get
       - run: flutter analyze --no-fatal-infos
       - name: Build APK
         run: >
           flutter build apk --release
+          --build-number=${{ github.run_number }}
           --dart-define=SUPABASE_URL=${{ secrets.SUPABASE_URL }}
           --dart-define=SUPABASE_ANON_KEY=${{ secrets.SUPABASE_ANON_KEY }}
       - uses: actions/upload-artifact@v4
         with:
           name: sondea-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publicar release (la app se actualiza desde aquí)
+        if: github.event_name == 'push' && env.KEYSTORE_PATH != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ github.event.head_commit.message }}
+          RUN: ${{ github.run_number }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk sondea.apk
+          gh release create "build-$RUN" sondea.apk \
+            --title "Build $RUN" \
+            --notes "$NOTES" \
+            --latest
