@@ -121,7 +121,8 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _reload() async {
     final c = await widget.db.catches();
     final w = await widget.db.waypoints();
-    if (mounted) setState(() {
+    if (!mounted) return;
+    setState(() {
       _catches = c;
       _waypoints = w;
     });
