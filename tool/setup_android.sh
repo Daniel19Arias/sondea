@@ -9,7 +9,7 @@ if [ ! -d android ]; then
 fi
 
 MANIFEST=android/app/src/main/AndroidManifest.xml
-for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET REQUEST_INSTALL_PACKAGES; do
+for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET REQUEST_INSTALL_PACKAGES WRITE_EXTERNAL_STORAGE; do
   if ! grep -q "android.permission.$perm" "$MANIFEST"; then
     sed -i "s|<application|<uses-permission android:name=\"android.permission.$perm\"/>\n    <application|" "$MANIFEST"
   fi
@@ -50,6 +50,45 @@ EOF
     mv android/build.gradle.new android/build.gradle
   fi
 fi
+# ota_update exige declarar su FileProvider, su receiver y filepaths.xml; sin ellos
+# la app se cierra al intentar instalar la actualización.
+mkdir -p android/app/src/main/res/xml
+cat > android/app/src/main/res/xml/filepaths.xml <<'XML'
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="internal_apk_storage" path="ota_update/" />
+</paths>
+XML
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+s = p.read_text()
+if "OtaUpdateFileProvider" in s:
+    raise SystemExit(0)
+block = '''        <provider
+            android:name="sk.fourq.otaupdate.OtaUpdateFileProvider"
+            android:authorities="${applicationId}.ota_update_provider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/filepaths" />
+        </provider>
+        <receiver
+            android:name="sk.fourq.otaupdate.InstallResultReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="${applicationId}.ACTION_INSTALL_COMPLETE" />
+            </intent-filter>
+        </receiver>
+    '''
+if "</application>" not in s:
+    raise SystemExit("ERROR: no encuentro </application> en el manifiesto")
+s = s.replace("</application>", block + "</application>", 1)
+p.write_text(s)
+print("Provider y receiver de ota_update añadidos")
+PY
+
 # ota_update exige "core library desugaring".
 python3 - <<'PY'
 import pathlib
