@@ -23,6 +23,11 @@ String fmtKg(double w) {
   return s.replaceAll('.', ',');
 }
 
+String fmtDepth(double d) {
+  final s = d.toStringAsFixed(1);
+  return (s.endsWith('.0') ? s.substring(0, s.length - 2) : s).replaceAll('.', ',');
+}
+
 String two(int n) => n.toString().padLeft(2, '0');
 
 String hhmm(DateTime t) => '${two(t.hour)}:${two(t.minute)}';

@@ -11,6 +11,8 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'auth_screen.dart';
 import 'catch_sheet.dart';
 import 'db.dart';
+import 'depth_map.dart';
+import 'depth_sheet.dart';
 import 'geo.dart';
 import 'lists.dart';
 import 'main.dart' show hasBackend;
@@ -59,6 +61,10 @@ class _MapScreenState extends State<MapScreen> {
 
   List<Catch> _catches = [];
   List<Waypoint> _waypoints = [];
+  List<Sounding> _soundings = [];
+  DepthRaster? _raster;
+  int _overlaySeq = 0;
+  double _zoom = 0;
   final List<LatLng> _track = [];
   LatLng? _me;
   Position? _pos;
@@ -79,7 +85,11 @@ class _MapScreenState extends State<MapScreen> {
     final reservoirs = await loadReservoirs();
     await _reload();
     if (!mounted) return;
-    setState(() => _reservoirs = reservoirs);
+    setState(() {
+      _reservoirs = reservoirs;
+      _zoom = reservoirs.first.zoom;
+    });
+    _rebuildOverlay();
     _startLocation();
     checkAndUpdate(context);
     if (hasBackend && Supabase.instance.client.auth.currentUser != null) {
@@ -92,11 +102,97 @@ class _MapScreenState extends State<MapScreen> {
   Future<void> _reload() async {
     final c = await widget.db.catches();
     final w = await widget.db.waypoints();
+    final s = await widget.db.soundings();
     if (!mounted) return;
     setState(() {
       _catches = c;
       _waypoints = w;
+      _soundings = s;
     });
+    if (_reservoirs.isNotEmpty) _rebuildOverlay();
+  }
+
+  List<Sounding> get _resSoundings =>
+      _soundings.where((s) => s.reservoirId == _res.id).toList();
+
+  /// Regenera la imagen de isobatas a partir de las sondas del embalse actual.
+  Future<void> _rebuildOverlay() async {
+    final seq = ++_overlaySeq;
+    final s = _resSoundings;
+    if (s.isEmpty) {
+      if (mounted && _raster != null) setState(() => _raster = null);
+      return;
+    }
+    final raster = await buildDepthRaster(
+      lats: [for (final e in s) e.lat],
+      lngs: [for (final e in s) e.lng],
+      depths: [for (final e in s) e.depthM],
+      alpha: _mode == MapMode.isobatas ? 255 : 150,
+    );
+    if (!mounted || seq != _overlaySeq) return;
+    setState(() => _raster = raster);
+  }
+
+  // ---- Sondas -------------------------------------------------------------
+
+  Future<void> _addSounding({LatLng? at}) async {
+    final pos = at ?? _me;
+    if (pos == null) {
+      _snack('Esperando GPS… o mantén pulsado el mapa para elegir el punto');
+      return;
+    }
+    final depth = await showDepthSheet(context, title: 'Profundidad aquí');
+    if (depth == null) return;
+    await widget.db.addSounding(_res.id, pos.latitude, pos.longitude, depth);
+    await _reload();
+    _sync();
+  }
+
+  Future<void> _openSounding(Sounding s) async {
+    final del = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Sonda: ${fmtDepth(s.depthM)} m'),
+        content: Text(fmtDate(s.createdAt.toLocal())),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cerrar')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Borrar')),
+        ],
+      ),
+    );
+    if (del == true) {
+      await widget.db.deleteSounding(s.id);
+      deleteRemote('soundings', s.id);
+      await _reload();
+    }
+  }
+
+  Future<void> _longPress(LatLng at) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.place),
+              title: const Text('Guardar punto'),
+              onTap: () => Navigator.pop(ctx, 'point'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.straighten),
+              title: const Text('Añadir sonda de profundidad aquí'),
+              onTap: () => Navigator.pop(ctx, 'sound'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (choice == 'point') {
+      await _addWaypoint(at);
+    } else if (choice == 'sound') {
+      await _addSounding(at: at);
+    }
   }
 
   Future<void> _startLocation() async {
@@ -215,17 +311,37 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
-  String? _hintLine() {
+  /// Líneas informativas del panel: fondo bajo ti, destino o curva más cercana.
+  List<String> _hintLines() {
     final me = _me;
-    if (me == null) return null;
+    if (me == null) return [];
+    final out = <String>[];
+
+    Sounding? near;
+    var best = 40.0;
+    for (final s in _resSoundings) {
+      final d = metersBetween(me, LatLng(s.lat, s.lng));
+      if (d < best) {
+        best = d;
+        near = s;
+      }
+    }
+    if (near != null) {
+      out.add('≈ ${fmtDepth(near.depthM)} m de fondo (sonda a ${best.round()} m)');
+    }
+
     final t = _target;
     if (t != null) {
       final to = LatLng(t.lat, t.lng);
-      return '→ ${t.name}: ${fmtDist(metersBetween(me, to))} al ${cardinal(bearingTo(me, to))}';
+      out.add('→ ${t.name}: ${fmtDist(metersBetween(me, to))} al ${cardinal(bearingTo(me, to))}');
+    } else {
+      final n = _res.nearestContour(me);
+      if (n != null) {
+        out.add(
+            '→ Curva de ${n.depthM.round()} m: ${fmtDist(n.meters)} al ${cardinal(n.bearing)}');
+      }
     }
-    final n = _res.nearestContour(me);
-    if (n == null) return null;
-    return '→ Curva de ${n.depthM.round()} m: ${fmtDist(n.meters)} al ${cardinal(n.bearing)}';
+    return out;
   }
 
   // ---- Offline ------------------------------------------------------------
@@ -278,6 +394,7 @@ class _MapScreenState extends State<MapScreen> {
   void _selectReservoir(int i) {
     setState(() => _ri = i);
     _map.move(_reservoirs[i].center, _reservoirs[i].zoom);
+    _rebuildOverlay();
   }
 
   @override
@@ -346,10 +463,16 @@ class _MapScreenState extends State<MapScreen> {
         initialZoom: r.zoom,
         maxZoom: 19,
         backgroundColor: _mode == MapMode.isobatas ? kLand : const Color(0xFFE0E0E0),
-        onLongPress: (_, ll) => _addWaypoint(ll),
+        onLongPress: (_, ll) => _longPress(ll),
         onMapEvent: (_) {
           final rot = _map.camera.rotation;
-          if (rot != _rotation) setState(() => _rotation = rot);
+          final z = _map.camera.zoom;
+          if (rot != _rotation || (z - _zoom).abs() > 0.3) {
+            setState(() {
+              _rotation = rot;
+              _zoom = z;
+            });
+          }
         },
       ),
       children: [
@@ -360,6 +483,17 @@ class _MapScreenState extends State<MapScreen> {
             tileProvider: _store.getTileProvider(),
           ),
         if (showDepth) PolygonLayer(polygons: _polygons(r)),
+        if (showDepth && _raster != null)
+          OverlayImageLayer(overlayImages: [
+            OverlayImage(
+              bounds: LatLngBounds(
+                LatLng(_raster!.south, _raster!.west),
+                LatLng(_raster!.north, _raster!.east),
+              ),
+              imageProvider: MemoryImage(_raster!.png),
+              gaplessPlayback: true,
+            ),
+          ]),
         PolylineLayer(polylines: [
           if (_track.length > 1)
             Polyline(points: _track, strokeWidth: 3, color: Colors.orangeAccent),
@@ -372,6 +506,29 @@ class _MapScreenState extends State<MapScreen> {
             ),
         ]),
         MarkerLayer(markers: [
+          if (_zoom >= 16 && _mode != MapMode.foto || _zoom >= 17)
+            for (final s in _resSoundings)
+              Marker(
+                point: LatLng(s.lat, s.lng),
+                width: 40,
+                height: 20,
+                rotate: true,
+                child: GestureDetector(
+                  onTap: () => _openSounding(s),
+                  child: Container(
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withAlpha(220),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      fmtDepth(s.depthM),
+                      style: const TextStyle(
+                          fontSize: 11, fontWeight: FontWeight.w800, color: kNavy),
+                    ),
+                  ),
+                ),
+              ),
           for (final w in _waypoints)
             Marker(
               point: LatLng(w.lat, w.lng),
@@ -515,7 +672,7 @@ class _MapScreenState extends State<MapScreen> {
     final today = _todayMeters >= 1000
         ? (_todayMeters / 1000).toStringAsFixed(1).replaceAll('.', ',')
         : _todayMeters.round().toString();
-    final line = _hintLine();
+    final lines = _hintLines();
     return Card(
       elevation: 3,
       margin: EdgeInsets.zero,
@@ -531,8 +688,8 @@ class _MapScreenState extends State<MapScreen> {
                 _stat(today, _todayMeters >= 1000 ? 'km hoy' : 'm hoy'),
               ],
             ),
-            if (line != null) ...[
-              const Divider(height: 12),
+            if (lines.isNotEmpty) const Divider(height: 12),
+            for (final line in lines)
               Row(
                 children: [
                   Expanded(
@@ -540,14 +697,13 @@ class _MapScreenState extends State<MapScreen> {
                         style: const TextStyle(
                             color: kAccent, fontWeight: FontWeight.w700)),
                   ),
-                  if (_target != null)
+                  if (_target != null && line.startsWith('→'))
                     GestureDetector(
                       onTap: () => setState(() => _target = null),
                       child: const Icon(Icons.close, size: 20),
                     ),
                 ],
               ),
-            ],
           ],
         ),
       ),
@@ -562,10 +718,11 @@ class _MapScreenState extends State<MapScreen> {
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
         onTap: () {
-          if (!_res.hasDepthData && _mode == MapMode.foto) {
-            _snack('Este embalse aún no tiene datos de profundidad');
-          }
           setState(() => _mode = _mode.next);
+          if (!_res.hasDepthData && _resSoundings.isEmpty && _mode != MapMode.foto) {
+            _snack('Aún no hay profundidades: usa «+ Fondo» para añadir sondas');
+          }
+          _rebuildOverlay();
         },
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
@@ -616,7 +773,10 @@ class _MapScreenState extends State<MapScreen> {
                 selected: i == _ri,
                 leading: const Icon(Icons.water),
                 title: Text(_reservoirs[i].name),
-                subtitle: _reservoirs[i].hasDepthData ? null : const Text('Sin datos de profundidad'),
+                subtitle: _reservoirs[i].hasDepthData ||
+                        _soundings.any((s) => s.reservoirId == _reservoirs[i].id)
+                    ? null
+                    : const Text('Sin datos de profundidad'),
                 onTap: () {
                   Navigator.pop(context);
                   _selectReservoir(i);
@@ -712,6 +872,22 @@ class _MapScreenState extends State<MapScreen> {
           if (!_full && _me != null)
             Positioned(top: pad.top + 64, left: 8, right: 64, child: _navPanel()),
           if (!_full) Positioned(left: 8, bottom: pad.bottom + 40, child: _layerChip()),
+          Positioned(
+            right: 16,
+            bottom: pad.bottom + 84,
+            child: FilledButton.tonal(
+              onPressed: _addSounding,
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: kNavy,
+                minimumSize: const Size(110, 48),
+                shape: const StadiumBorder(),
+                elevation: 3,
+                textStyle: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+              ),
+              child: const Text('+ Fondo'),
+            ),
+          ),
           Positioned(
             right: 16,
             bottom: pad.bottom + 16,

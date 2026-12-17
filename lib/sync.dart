@@ -31,6 +31,23 @@ Future<void> syncPending(LocalDb db) async {
       await db.markSynced('catches', [for (final r in catches) r['id']! as String]);
     }
 
+    final sounds = await db.unsynced('soundings');
+    if (sounds.isNotEmpty) {
+      await client.from('soundings').upsert([
+        for (final r in sounds)
+          {
+            'id': r['id'],
+            'user_id': user.id,
+            'reservoir_id': r['reservoir_id'],
+            'lat': r['lat'],
+            'lng': r['lng'],
+            'depth_m': r['depth_m'],
+            'created_at': r['created_at'],
+          }
+      ]);
+      await db.markSynced('soundings', [for (final r in sounds) r['id']! as String]);
+    }
+
     final wps = await db.unsynced('waypoints');
     if (wps.isNotEmpty) {
       await client.from('waypoints').upsert([
@@ -67,6 +84,18 @@ Future<void> pullRemote(LocalDb db) async {
           'weight_kg': (r['weight_kg'] as num?)?.toDouble(),
           'bait': r['bait'],
           'note': r['note'],
+        }
+    ]);
+    final sounds = await client.from('soundings').select();
+    await db.insertSynced('soundings', [
+      for (final r in sounds)
+        {
+          'id': r['id'],
+          'reservoir_id': r['reservoir_id'],
+          'lat': (r['lat'] as num).toDouble(),
+          'lng': (r['lng'] as num).toDouble(),
+          'depth_m': (r['depth_m'] as num).toDouble(),
+          'created_at': r['created_at'],
         }
     ]);
     final wps = await client.from('waypoints').select();

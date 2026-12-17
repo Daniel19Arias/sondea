@@ -4,6 +4,17 @@ import 'package:uuid/uuid.dart';
 
 const _uuid = Uuid();
 
+const _soundingsSql = '''
+  CREATE TABLE soundings(
+    id TEXT PRIMARY KEY,
+    reservoir_id TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    depth_m REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0
+  )''';
+
 class Catch {
   Catch({
     required this.id,
@@ -84,6 +95,47 @@ class Waypoint {
       };
 }
 
+/// Medida de profundidad en un punto (sonda).
+class Sounding {
+  Sounding({
+    required this.id,
+    required this.reservoirId,
+    required this.lat,
+    required this.lng,
+    required this.depthM,
+    required this.createdAt,
+    this.synced = false,
+  });
+
+  final String id;
+  final String reservoirId;
+  final double lat;
+  final double lng;
+  final double depthM;
+  final DateTime createdAt;
+  final bool synced;
+
+  factory Sounding.fromRow(Map<String, Object?> r) => Sounding(
+        id: r['id']! as String,
+        reservoirId: r['reservoir_id']! as String,
+        lat: r['lat']! as double,
+        lng: r['lng']! as double,
+        depthM: r['depth_m']! as double,
+        createdAt: DateTime.parse(r['created_at']! as String),
+        synced: (r['synced'] as int? ?? 0) == 1,
+      );
+
+  Map<String, Object?> toRow() => {
+        'id': id,
+        'reservoir_id': reservoirId,
+        'lat': lat,
+        'lng': lng,
+        'depth_m': depthM,
+        'created_at': createdAt.toUtc().toIso8601String(),
+        'synced': synced ? 1 : 0,
+      };
+}
+
 /// Base de datos local (SQLite). Es la fuente de verdad: la app funciona sin red.
 class LocalDb {
   LocalDb._(this._db);
@@ -93,7 +145,7 @@ class LocalDb {
     final path = p.join(await getDatabasesPath(), 'sondea.db');
     final db = await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: (db, _) async {
         await db.execute('''
           CREATE TABLE catches(
@@ -115,10 +167,14 @@ class LocalDb {
             lng REAL NOT NULL,
             synced INTEGER NOT NULL DEFAULT 0
           )''');
+        await db.execute(_soundingsSql);
       },
       onUpgrade: (db, oldVersion, _) async {
         if (oldVersion < 2) {
           await db.execute('ALTER TABLE catches ADD COLUMN note TEXT');
+        }
+        if (oldVersion < 3) {
+          await db.execute(_soundingsSql);
         }
       },
     );
@@ -159,6 +215,27 @@ class LocalDb {
     final rows = await _db.query('waypoints', orderBy: 'name');
     return rows.map(Waypoint.fromRow).toList();
   }
+
+  Future<Sounding> addSounding(String reservoirId, double lat, double lng, double depthM) async {
+    final s = Sounding(
+      id: _uuid.v4(),
+      reservoirId: reservoirId,
+      lat: lat,
+      lng: lng,
+      depthM: depthM,
+      createdAt: DateTime.now(),
+    );
+    await _db.insert('soundings', s.toRow());
+    return s;
+  }
+
+  Future<List<Sounding>> soundings() async {
+    final rows = await _db.query('soundings', orderBy: 'created_at DESC');
+    return rows.map(Sounding.fromRow).toList();
+  }
+
+  Future<void> deleteSounding(String id) async =>
+      _db.delete('soundings', where: 'id = ?', whereArgs: [id]);
 
   Future<List<Map<String, Object?>>> unsynced(String table) =>
       _db.query(table, where: 'synced = 0');
