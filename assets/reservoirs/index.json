@@ -3,21 +3,23 @@
     "id": "jarosa",
     "name": "La Jarosa",
     "center": [
-      40.66917,
-      -4.12194
+      40.6672,
+      -4.1232
     ],
     "zoom": 15,
     "bounds": [
       [
-        40.655,
-        -4.14
+        40.658,
+        -4.134
       ],
       [
-        40.682,
-        -4.105
+        40.677,
+        -4.112
       ]
     ],
-    "isobaths": "assets/reservoirs/jarosa.geojson"
+    "isobaths": "assets/reservoirs/jarosa.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 1084 m). No son medidas."
   },
   {
     "id": "demo",

@@ -39,6 +39,8 @@ class Reservoir {
     required this.bands,
     required this.contours,
     this.isDemo = false,
+    this.isEstimate = false,
+    this.note,
   });
 
   final String id;
@@ -49,6 +51,10 @@ class Reservoir {
   final List<Band> bands;
   final List<Contour> contours;
   final bool isDemo;
+
+  /// Las isobatas del archivo son una estimación, no mediciones.
+  final bool isEstimate;
+  final String? note;
 
   bool get hasDepthData => bands.isNotEmpty || contours.isNotEmpty;
 
@@ -124,6 +130,8 @@ Future<List<Reservoir>> loadReservoirs() async {
       bands: bands,
       contours: contours,
       isDemo: r['demo'] == true,
+      isEstimate: r['estimated'] == true,
+      note: r['note'] as String?,
     ));
   }
   return out;

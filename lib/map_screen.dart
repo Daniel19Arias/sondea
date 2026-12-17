@@ -91,6 +91,7 @@ class _MapScreenState extends State<MapScreen> {
     });
     _rebuildOverlay();
     _startLocation();
+    _warnIfEstimate();
     checkAndUpdate(context);
     if (hasBackend && Supabase.instance.client.auth.currentUser != null) {
       await pullRemote(widget.db);
@@ -395,6 +396,8 @@ class _MapScreenState extends State<MapScreen> {
     setState(() => _ri = i);
     _map.move(_reservoirs[i].center, _reservoirs[i].zoom);
     _rebuildOverlay();
+    _warned = false;
+    _warnIfEstimate();
   }
 
   @override
@@ -612,11 +615,42 @@ class _MapScreenState extends State<MapScreen> {
                     ),
                   ],
                 ),
+                if (r.isEstimate || r.isDemo)
+                  Text(
+                    r.isDemo ? 'DATOS FICTICIOS' : 'ISOBATAS ESTIMADAS',
+                    style: const TextStyle(
+                        fontSize: 10, fontWeight: FontWeight.w800, color: kAccent),
+                  ),
               ],
             ),
           ),
         ),
       ],
+    );
+  }
+
+  bool _warned = false;
+
+  /// Avisa (una vez por sesión) de que las isobatas del embalse son estimadas.
+  void _warnIfEstimate() {
+    final r = _res;
+    if (_warned || !(r.isEstimate || r.isDemo) || !mounted) return;
+    _warned = true;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(r.isDemo ? 'Datos ficticios' : 'Isobatas estimadas'),
+        content: Text(
+          r.isDemo
+              ? 'Este embalse es solo una demostración del estilo del mapa.'
+              : '${r.note ?? ''}\n\nPueden fallar bastante. Si hoy el nivel del agua es '
+                  'distinto, las profundidades reales también lo serán. Mejóralas '
+                  'midiendo con «+ Fondo». No es una carta náutica.',
+        ),
+        actions: [
+          FilledButton(onPressed: () => Navigator.pop(ctx), child: const Text('Entendido')),
+        ],
+      ),
     );
   }
 
