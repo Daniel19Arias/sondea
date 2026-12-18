@@ -22,6 +22,72 @@
     "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 1084 m). No son medidas."
   },
   {
+    "id": "valmayor",
+    "name": "Valmayor",
+    "center": [
+      40.53869,
+      -4.05374
+    ],
+    "zoom": 13,
+    "bounds": [
+      [
+        40.5173,
+        -4.0665
+      ],
+      [
+        40.56,
+        -4.041
+      ]
+    ],
+    "isobaths": "assets/reservoirs/valmayor.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 826 m). No son medidas."
+  },
+  {
+    "id": "pedrezuela",
+    "name": "Pedrezuela",
+    "center": [
+      40.76388,
+      -3.62754
+    ],
+    "zoom": 15,
+    "bounds": [
+      [
+        40.7472,
+        -3.6433
+      ],
+      [
+        40.7806,
+        -3.6118
+      ]
+    ],
+    "isobaths": "assets/reservoirs/pedrezuela.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 823 m). No son medidas."
+  },
+  {
+    "id": "alange",
+    "name": "Alange",
+    "center": [
+      38.7204,
+      -6.2465
+    ],
+    "zoom": 12,
+    "bounds": [
+      [
+        38.6438,
+        -6.3185
+      ],
+      [
+        38.797,
+        -6.1745
+      ]
+    ],
+    "isobaths": "assets/reservoirs/alange.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 270 m). No son medidas."
+  },
+  {
     "id": "demo",
     "name": "Demo (datos ficticios)",
     "demo": true,
