@@ -88,6 +88,50 @@
     "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 270 m). No son medidas."
   },
   {
+    "id": "orellana",
+    "name": "Orellana",
+    "center": [
+      39.01632,
+      -5.45634
+    ],
+    "zoom": 13,
+    "bounds": [
+      [
+        38.9729,
+        -5.5475
+      ],
+      [
+        39.0598,
+        -5.3652
+      ]
+    ],
+    "isobaths": "assets/reservoirs/orellana.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 316 m). No son medidas."
+  },
+  {
+    "id": "garciadesola",
+    "name": "García de Sola",
+    "center": [
+      39.1874,
+      -5.1601
+    ],
+    "zoom": 13,
+    "bounds": [
+      [
+        39.1355,
+        -5.2194
+      ],
+      [
+        39.2393,
+        -5.1008
+      ]
+    ],
+    "isobaths": "assets/reservoirs/garciadesola.geojson",
+    "estimated": true,
+    "note": "Isobatas ESTIMADAS a partir del terreno (MDT del IGN), referidas al nivel del agua del vuelo LiDAR (cota 355 m). No son medidas."
+  },
+  {
     "id": "demo",
     "name": "Demo (datos ficticios)",
     "demo": true,
