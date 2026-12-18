@@ -4,6 +4,25 @@ import 'package:uuid/uuid.dart';
 
 const _uuid = Uuid();
 
+const _tripsSql = '''
+  CREATE TABLE trips(
+    id TEXT PRIMARY KEY,
+    reservoir_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    distance_m REAL NOT NULL DEFAULT 0
+  )''';
+
+const _trackSql = '''
+  CREATE TABLE track_points(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trip_id TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    t TEXT NOT NULL
+  )''';
+
 const _soundingsSql = '''
   CREATE TABLE soundings(
     id TEXT PRIMARY KEY,
@@ -136,6 +155,36 @@ class Sounding {
       };
 }
 
+/// Salida de pesca: un día en un embalse, con su rastro.
+class Trip {
+  Trip({
+    required this.id,
+    required this.reservoirId,
+    required this.day,
+    required this.startedAt,
+    required this.endedAt,
+    required this.distanceM,
+  });
+
+  final String id;
+  final String reservoirId;
+  final String day; // yyyy-mm-dd (hora local)
+  final DateTime startedAt;
+  final DateTime endedAt;
+  final double distanceM;
+
+  Duration get duration => endedAt.difference(startedAt);
+
+  factory Trip.fromRow(Map<String, Object?> r) => Trip(
+        id: r['id']! as String,
+        reservoirId: r['reservoir_id']! as String,
+        day: r['day']! as String,
+        startedAt: DateTime.parse(r['started_at']! as String),
+        endedAt: DateTime.parse(r['ended_at']! as String),
+        distanceM: (r['distance_m'] as num? ?? 0).toDouble(),
+      );
+}
+
 /// Base de datos local (SQLite). Es la fuente de verdad: la app funciona sin red.
 class LocalDb {
   LocalDb._(this._db);
@@ -145,7 +194,7 @@ class LocalDb {
     final path = p.join(await getDatabasesPath(), 'sondea.db');
     final db = await openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: (db, _) async {
         await db.execute('''
           CREATE TABLE catches(
@@ -168,6 +217,8 @@ class LocalDb {
             synced INTEGER NOT NULL DEFAULT 0
           )''');
         await db.execute(_soundingsSql);
+        await db.execute(_tripsSql);
+        await db.execute(_trackSql);
       },
       onUpgrade: (db, oldVersion, _) async {
         if (oldVersion < 2) {
@@ -175,6 +226,10 @@ class LocalDb {
         }
         if (oldVersion < 3) {
           await db.execute(_soundingsSql);
+        }
+        if (oldVersion < 4) {
+          await db.execute(_tripsSql);
+          await db.execute(_trackSql);
         }
       },
     );
@@ -227,6 +282,84 @@ class LocalDb {
     );
     await _db.insert('soundings', s.toRow());
     return s;
+  }
+
+  Future<void> addSoundings(String reservoirId, List<List<double>> latLngDepth) async {
+    final batch = _db.batch();
+    final now = DateTime.now();
+    for (final p in latLngDepth) {
+      batch.insert(
+        'soundings',
+        Sounding(
+          id: _uuid.v4(),
+          reservoirId: reservoirId,
+          lat: p[0],
+          lng: p[1],
+          depthM: p[2],
+          createdAt: now,
+        ).toRow(),
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  // ---- Salidas y rastro ---------------------------------------------------
+
+  /// Devuelve la salida de ese día y embalse, creándola si no existe.
+  Future<String> ensureTrip(String reservoirId, String day) async {
+    final rows = await _db.query(
+      'trips',
+      columns: ['id'],
+      where: 'reservoir_id = ? AND day = ?',
+      whereArgs: [reservoirId, day],
+    );
+    if (rows.isNotEmpty) return rows.first['id']! as String;
+    final id = _uuid.v4();
+    final now = DateTime.now().toUtc().toIso8601String();
+    await _db.insert('trips', {
+      'id': id,
+      'reservoir_id': reservoirId,
+      'day': day,
+      'started_at': now,
+      'ended_at': now,
+      'distance_m': 0.0,
+    });
+    return id;
+  }
+
+  Future<void> addTrackPoint(String tripId, double lat, double lng, double addMeters) async {
+    final now = DateTime.now().toUtc().toIso8601String();
+    await _db.insert('track_points', {'trip_id': tripId, 'lat': lat, 'lng': lng, 't': now});
+    await _db.rawUpdate(
+      'UPDATE trips SET ended_at = ?, distance_m = distance_m + ? WHERE id = ?',
+      [now, addMeters, tripId],
+    );
+  }
+
+  Future<double> distanceOfDay(String day) async {
+    final r = await _db.rawQuery('SELECT SUM(distance_m) AS d FROM trips WHERE day = ?', [day]);
+    return (r.first['d'] as num? ?? 0).toDouble();
+  }
+
+  Future<List<Trip>> trips() async {
+    final rows = await _db.query('trips', orderBy: 'started_at DESC');
+    return rows.map(Trip.fromRow).toList();
+  }
+
+  Future<List<List<double>>> trackPoints(String tripId) async {
+    final rows = await _db.query(
+      'track_points',
+      columns: ['lat', 'lng'],
+      where: 'trip_id = ?',
+      whereArgs: [tripId],
+      orderBy: 'id',
+    );
+    return [for (final r in rows) [r['lat']! as double, r['lng']! as double]];
+  }
+
+  Future<void> deleteTrip(String id) async {
+    await _db.delete('track_points', where: 'trip_id = ?', whereArgs: [id]);
+    await _db.delete('trips', where: 'id = ?', whereArgs: [id]);
   }
 
   Future<List<Sounding>> soundings() async {

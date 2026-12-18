@@ -37,6 +37,8 @@ jobs:
 
       - run: bash tool/setup_android.sh
       - run: flutter pub get
+      - name: Icono de la app
+        run: dart run flutter_launcher_icons
       - run: flutter analyze --no-fatal-infos
       - name: Build APK
         run: >

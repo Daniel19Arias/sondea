@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map_tile_caching/flutter_map_tile_caching.dart';
@@ -17,7 +18,9 @@ import 'geo.dart';
 import 'lists.dart';
 import 'main.dart' show hasBackend;
 import 'reservoir.dart';
+import 'import_sounding.dart';
 import 'sync.dart';
+import 'trips_screen.dart';
 import 'theme.dart';
 import 'updater.dart';
 
@@ -69,6 +72,10 @@ class _MapScreenState extends State<MapScreen> {
   LatLng? _me;
   Position? _pos;
   double _todayMeters = 0;
+  String? _tripKey;
+  Future<String>? _tripFuture;
+  List<LatLng>? _shownTrack;
+  final _camTick = ValueNotifier<int>(0);
   Waypoint? _target;
   StreamSubscription<Position>? _posSub;
   double? _downloadProgress;
@@ -83,6 +90,7 @@ class _MapScreenState extends State<MapScreen> {
 
   Future<void> _init() async {
     final reservoirs = await loadReservoirs();
+    _todayMeters = await widget.db.distanceOfDay(dayKey(DateTime.now()));
     await _reload();
     if (!mounted) return;
     setState(() {
@@ -204,24 +212,65 @@ class _MapScreenState extends State<MapScreen> {
     if (perm == LocationPermission.denied || perm == LocationPermission.deniedForever) {
       return;
     }
-    _posSub = Geolocator.getPositionStream(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.best,
-        distanceFilter: 2,
-      ),
-    ).listen((p) {
+    _posSub = Geolocator.getPositionStream(locationSettings: _locationSettings()).listen((p) {
       final ll = LatLng(p.latitude, p.longitude);
+      final prev = _me;
+      double? step; // metros recorridos desde el punto anterior, si es fiable
+      if (p.accuracy <= 25) {
+        step = prev == null ? 0 : metersBetween(prev, ll);
+        if (step <= 2 && prev != null) step = null;
+      }
       setState(() {
-        final prev = _me;
-        if (prev != null && p.accuracy <= 25) {
-          final step = metersBetween(prev, ll);
-          if (step > 2) _todayMeters += step;
-        }
+        if (step != null) _todayMeters += step;
         _pos = p;
         _me = ll;
         _track.add(ll);
       });
+      if (step != null) _persistPoint(ll, step);
     });
+  }
+
+  /// Con el servicio en primer plano el GPS sigue con la pantalla apagada.
+  LocationSettings _locationSettings() {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.best,
+        distanceFilter: 2,
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: 'Sondea',
+          notificationText: 'Registrando tu rastro de pesca',
+          enableWakeLock: true,
+        ),
+      );
+    }
+    return const LocationSettings(accuracy: LocationAccuracy.best, distanceFilter: 2);
+  }
+
+  /// Guarda el punto en la salida de hoy (una por día y embalse).
+  Future<void> _persistPoint(LatLng ll, double step) async {
+    if (_reservoirs.isEmpty) return;
+    final key = '${_res.id}|${dayKey(DateTime.now())}';
+    if (_tripKey != key || _tripFuture == null) {
+      _tripKey = key;
+      _tripFuture = widget.db.ensureTrip(_res.id, dayKey(DateTime.now()));
+    }
+    final id = await _tripFuture!;
+    await widget.db.addTrackPoint(id, ll.latitude, ll.longitude, step);
+  }
+
+  Future<void> _showTrip(Trip t) async {
+    final pts = await widget.db.trackPoints(t.id);
+    if (!mounted) return;
+    if (pts.length < 2) {
+      _snack('Esta salida no tiene rastro guardado');
+      return;
+    }
+    final line = [for (final p in pts) LatLng(p[0], p[1])];
+    setState(() => _shownTrack = line);
+    _map.fitCamera(CameraFit.bounds(
+      bounds: LatLngBounds.fromPoints(line),
+      padding: const EdgeInsets.all(48),
+    ));
   }
 
   void _snack(String msg) =>
@@ -403,6 +452,7 @@ class _MapScreenState extends State<MapScreen> {
   @override
   void dispose() {
     _posSub?.cancel();
+    _camTick.dispose();
     _map.dispose();
     super.dispose();
   }
@@ -468,6 +518,7 @@ class _MapScreenState extends State<MapScreen> {
         backgroundColor: _mode == MapMode.isobatas ? kLand : const Color(0xFFE0E0E0),
         onLongPress: (_, ll) => _longPress(ll),
         onMapEvent: (_) {
+          _camTick.value++;
           final rot = _map.camera.rotation;
           final z = _map.camera.zoom;
           if (rot != _rotation || (z - _zoom).abs() > 0.3) {
@@ -498,6 +549,8 @@ class _MapScreenState extends State<MapScreen> {
             ),
           ]),
         PolylineLayer(polylines: [
+          if (_shownTrack != null)
+            Polyline(points: _shownTrack!, strokeWidth: 4, color: kBrand),
           if (_track.length > 1)
             Polyline(points: _track, strokeWidth: 3, color: Colors.orangeAccent),
           if (target != null && _me != null)
@@ -744,6 +797,54 @@ class _MapScreenState extends State<MapScreen> {
     );
   }
 
+  /// Escala del mapa: la barra más larga "redonda" que cabe en ~110 px.
+  Widget _scaleBar() {
+    return ValueListenableBuilder<int>(
+      valueListenable: _camTick,
+      builder: (_, __, ___) {
+        double mpp;
+        try {
+          final cam = _map.camera;
+          mpp = 156543.03392 *
+              math.cos(cam.center.latitude * math.pi / 180) /
+              math.pow(2, cam.zoom);
+        } catch (_) {
+          return const SizedBox.shrink();
+        }
+        const nice = [5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+        var m = nice.first.toDouble();
+        for (final n in nice) {
+          if (n / mpp <= 110) m = n.toDouble();
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              fmtDist(m),
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.w800,
+                shadows: [Shadow(blurRadius: 4)],
+              ),
+            ),
+            Container(
+              width: m / mpp,
+              height: 7,
+              decoration: const BoxDecoration(
+                border: Border(
+                  left: BorderSide(color: Colors.white, width: 2),
+                  right: BorderSide(color: Colors.white, width: 2),
+                  bottom: BorderSide(color: Colors.white, width: 2),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
   Widget _layerChip() {
     return Material(
       color: Colors.white,
@@ -829,6 +930,39 @@ class _MapScreenState extends State<MapScreen> {
               },
             ),
             ListTile(
+              leading: const Icon(Icons.route),
+              title: const Text('Mis salidas'),
+              onTap: () async {
+                Navigator.pop(context);
+                final names = {for (final r in _reservoirs) r.id: r.name};
+                final t = await Navigator.of(context).push<Trip>(MaterialPageRoute(
+                    builder: (_) => TripsScreen(db: widget.db, reservoirNames: names)));
+                if (t != null) await _showTrip(t);
+              },
+            ),
+            if (_shownTrack != null)
+              ListTile(
+                leading: const Icon(Icons.visibility_off),
+                title: const Text('Ocultar rastro de la salida'),
+                onTap: () {
+                  Navigator.pop(context);
+                  setState(() => _shownTrack = null);
+                },
+              ),
+            ListTile(
+              leading: const Icon(Icons.upload_file),
+              title: const Text('Importar sondas (GPX/CSV)'),
+              onTap: () async {
+                Navigator.pop(context);
+                final n = await importSoundings(context, widget.db, _res);
+                if (n > 0) {
+                  await _reload();
+                  _sync();
+                  _snack('$n sondas importadas');
+                }
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.place),
               title: const Text('Puntos guardados'),
               onTap: () async {
@@ -906,6 +1040,7 @@ class _MapScreenState extends State<MapScreen> {
           if (!_full && _me != null)
             Positioned(top: pad.top + 64, left: 8, right: 64, child: _navPanel()),
           if (!_full) Positioned(left: 8, bottom: pad.bottom + 40, child: _layerChip()),
+          Positioned(left: 14, bottom: pad.bottom + 100, child: _scaleBar()),
           Positioned(
             right: 16,
             bottom: pad.bottom + 84,

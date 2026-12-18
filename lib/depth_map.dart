@@ -63,6 +63,14 @@ _Raw _compute(_Job j) {
   maxX = minX + w * cell;
   minY = maxY - h * cell;
 
+  // Cubetas de 180 m: cada celda solo mira las sondas de su entorno (3x3 cubetas).
+  const bucket = 180.0;
+  final buckets = <int, List<int>>{};
+  for (var i = 0; i < n; i++) {
+    final key = ((xs[i] - minX) ~/ bucket) * 100000 + ((ys[i] - minY) ~/ bucket);
+    (buckets[key] ??= <int>[]).add(i);
+  }
+
   final rgba = Uint8List(w * h * 4);
   const r2 = _maxRadius * _maxRadius;
   for (var row = 0; row < h; row++) {
@@ -70,15 +78,23 @@ _Raw _compute(_Job j) {
     for (var col = 0; col < w; col++) {
       final x = minX + (col + 0.5) * cell;
       var sw = 0.0, sd = 0.0, minD2 = double.infinity;
-      for (var i = 0; i < n; i++) {
-        final dx = x - xs[i];
-        final dy = y - ys[i];
-        var d2 = dx * dx + dy * dy;
-        if (d2 < minD2) minD2 = d2;
-        if (d2 < 1e-4) d2 = 1e-4;
-        final wgt = 1 / d2;
-        sw += wgt;
-        sd += wgt * j.depths[i];
+      final bx = (x - minX) ~/ bucket;
+      final by = (y - minY) ~/ bucket;
+      for (var ox = -1; ox <= 1; ox++) {
+        for (var oy = -1; oy <= 1; oy++) {
+          final list = buckets[(bx + ox) * 100000 + (by + oy)];
+          if (list == null) continue;
+          for (final i in list) {
+            final dx = x - xs[i];
+            final dy = y - ys[i];
+            var d2 = dx * dx + dy * dy;
+            if (d2 < minD2) minD2 = d2;
+            if (d2 < 1e-4) d2 = 1e-4;
+            final wgt = 1 / d2;
+            sw += wgt;
+            sd += wgt * j.depths[i];
+          }
+        }
       }
       if (minD2 > r2) continue;
       final depth = sd / sw;

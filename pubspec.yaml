@@ -20,11 +20,23 @@ dependencies:
   http: ^1.2.2
   package_info_plus: ^8.1.2
   ota_update: ^7.0.0
+  file_picker: ^8.1.6
+  xml: ^6.5.0
+  share_plus: ^10.1.4
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.3
+
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "assets/icon/icon.png"
+  adaptive_icon_background: "#0E2A47"
+  adaptive_icon_foreground: "assets/icon/icon_fg.png"
 
 flutter:
   uses-material-design: true

@@ -9,7 +9,7 @@ if [ ! -d android ]; then
 fi
 
 MANIFEST=android/app/src/main/AndroidManifest.xml
-for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET REQUEST_INSTALL_PACKAGES WRITE_EXTERNAL_STORAGE; do
+for perm in ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION INTERNET REQUEST_INSTALL_PACKAGES WRITE_EXTERNAL_STORAGE FOREGROUND_SERVICE FOREGROUND_SERVICE_LOCATION POST_NOTIFICATIONS; do
   if ! grep -q "android.permission.$perm" "$MANIFEST"; then
     sed -i "s|<application|<uses-permission android:name=\"android.permission.$perm\"/>\n    <application|" "$MANIFEST"
   fi
